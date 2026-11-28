@@ -60,28 +60,31 @@ class NupModExportTests(unittest.TestCase):
         source_before = source.read_bytes()
         mods = self.tmp / "mods"
 
-        real_randomize = OOTRandomizer.randomize
-
-        def fake_randomize(self, rom_path):
-            if self.config.mod_dir is not None:
-                return real_randomize(self, rom_path)
+        def fake_run(self, info, output_path, seed, *, staged):
             # Stand-in for the full pipeline, which needs a game-shaped NUP the synthetic one is not.
-            out = Path(self.config.output_path)
-            shutil.copy2(rom_path, out)
-            add_files(out, 0, [("a/new.txt", b"new")])
-            out.with_suffix(".json").write_text("{}")
-            out.with_suffix(".patch.json").write_text("[]")
-            out.with_suffix(".spoiler.txt").write_text("spoiler")
+            staged.add("a/new.txt", b"new")
+            output_path.with_suffix(".json").write_text("{}")
+            output_path.with_suffix(".patch.json").write_text("[]")
+            output_path.with_suffix(".spoiler.txt").write_text("spoiler")
             return RandomizationResult(
-                rom_path=str(rom_path), output_path=str(out),
-                manifest_path=str(out.with_suffix(".json")),
-                patch_manifest_path=str(out.with_suffix(".patch.json")),
-                seed=self.config.seed, status="randomized-copy-created", target="", logic="", goal="",
-                item_order=[], dungeon_order=[], reachable_locations=[], placements=[],
-                nup_regions=[], patch_mode="",
+                rom_path=str(info.path),
+                output_path=str(output_path),
+                manifest_path=str(output_path.with_suffix(".json")),
+                patch_manifest_path=str(output_path.with_suffix(".patch.json")),
+                seed=seed,
+                status="randomized-copy-created",
+                target="",
+                logic="",
+                goal="",
+                item_order=[],
+                dungeon_order=[],
+                reachable_locations=[],
+                placements=[],
+                nup_regions=[],
+                patch_mode="",
             )
 
-        with mock.patch.object(OOTRandomizer, "randomize", fake_randomize):
+        with mock.patch.object(OOTRandomizer, "_run", fake_run):
             result = OOTRandomizer(RandomizerConfig(seed=7, mod_dir=str(mods))).randomize(str(source))
 
         mod = Path(result.output_path)

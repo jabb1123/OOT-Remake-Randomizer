@@ -117,3 +117,21 @@ class RestblSetSizesTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RestblCopySizeTests(unittest.TestCase):
+    SHARED = "Component/ShopParam/Npc_Hylia_020_Shop.game__component__ShopParam.bgyml"
+    OWN = "Component/ShopParam/Npc_Hylia_020_Shop_Adult.game__component__ShopParam.bgyml"
+
+    def test_copy_takes_shared_size_and_is_idempotent(self):
+        t = make_table({}, {self.SHARED: 777})
+        off = _restbl_entry_offset(t, self.SHARED)
+        shared = struct.unpack_from("<I", t, off)[0]
+        t1 = restbl_set_sizes(t, {self.OWN: shared}, new_paths={self.OWN})
+        self.assertEqual(size_of(t1, self.OWN), 777)
+        self.assertEqual(size_of(t1, self.SHARED), 777)
+        self.assertEqual(restbl_set_sizes(t1, {self.OWN: 777}, new_paths={self.OWN}), t1)
+
+    def test_copy_source_missing_is_detected(self):
+        t = make_table({}, {})
+        self.assertIsNone(_restbl_entry_offset(t, self.SHARED))

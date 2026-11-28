@@ -41,6 +41,60 @@ pip install -e .
 oot-randomizer --rom "/path/to/The Legend of Zelda Ocarina of Time   U2.0.0.nup" --seed 12345
 ```
 
+## CLI reference
+
+Commands: `randomize` (default), `logic`, `scan`, `consumers`.
+
+### `randomize`
+
+| Option | Description |
+| --- | --- |
+| `--rom PATH` | Path to the source `.nup` ROM (required) |
+| `--seed N` | Random seed; `0` generates one (default `0`) |
+| `--goal NAME` | Winning condition (default `ganon`) |
+| `--logic NAME` | Logic preset (default `glitchedless`) |
+| `--no-item-shuffle` | Keep item locations vanilla |
+| `--no-dungeon-shuffle` | Keep dungeon rewards vanilla |
+| `--no-song-shuffle` | Keep songs vanilla |
+| `--no-event-items` | Keep medallions, stones and ocarinas in their vanilla grant flows |
+| `--no-npc-items` | Keep bag, quiver and scale upgrades in their vanilla NPC and minigame grants |
+| `--no-skull-shuffle` | Keep vanilla House of Skulltula rewards |
+| `--no-heart-shuffle` | Keep loose overworld heart pieces vanilla |
+| `--progressive-items` | Make item families (Hookshot, Bow, ...) progressive |
+| `--shop-slots N` | Randomized shelf slots per shop, 0-4 (default `2`) |
+| `--skip-intro` | Skip the opening Introduction cutscene on a new game |
+| `--output PATH` | Write a patched ROM copy to this path; the original is never modified |
+| `--mod-dir DIR` | Write a loose-file RomFS mod folder into `DIR` instead of a ROM copy |
+| `--logic-file PATH` | Use a logic TOML file or directory (default `logic/world/`) |
+| `--no-logic` | Skip the completability check |
+| `--goal-only` | Require only the goal to be reachable, not every location |
+| `--no-bombchus-in-logic` | Exclude bombchus from logic |
+| `--one-major-per-dungeon` | Limit each dungeon to one major item |
+
+### `logic`
+
+| Command | Description |
+| --- | --- |
+| `logic template [--out PATH] [--force]` | Write a single-file starter logic listing every location (default `logic/world_template.toml`) |
+| `logic check [--file PATH]` | Validate the logic and test it against the vanilla game (default `logic/world/`) |
+
+### `scan`
+
+| Option | Description |
+| --- | --- |
+| `--rom PATH` | `.nup` file to scan (required) |
+| `--max-mb N` | Maximum megabytes to scan (default `256`) |
+| `--chunk-mb N` | Chunk size in megabytes (default `4`) |
+| `--json-out PATH` | Write the full JSON report to this file |
+
+### `consumers`
+
+| Argument or option | Description |
+| --- | --- |
+| `TOKEN` | Flag or token name to search for, e.g. `Item_Medal_Forest` (required) |
+| `--root DIR` | Folder of dumps to search (default `tmp/Events/raw`) |
+| `--ext EXT` | Only search files with this extension; repeatable |
+
 ## Loose-file mod export
 
 `--mod-dir DIR` skips writing a full patched ROM. It randomizes a scratch copy, then writes only the changed or new RomFS files to `DIR/<stem>_seed<N>/romfs/`, with the manifest, patch manifest, and spoiler log beside them. To load it in Eden/Lichii, copy that folder into the game's mod folder, `load\0400486024DEC000\`. The loose files override the base game files at the same paths. Paths in the mod are relative to the package RomFS root.

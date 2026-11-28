@@ -63,9 +63,7 @@ def parse_sarc(data: bytes) -> dict[str, bytes]:
     """Parse a Nintendo SARC archive and return {filename: bytes}."""
     if data[:4] != SARC_MAGIC:
         raise GameDataError(f"Not a SARC archive: magic={data[:4]!r}")
-    hdr_size, _bom, _fsize, data_offset = struct.unpack_from("<HHxIx", data, 4)  # rough parse
-    # Proper parse with correct offsets
-    hdr_size, bom_val, file_size, data_offset = struct.unpack_from("<HHII", data, 4)
+    hdr_size, _bom, _file_size, data_offset = struct.unpack_from("<HHII", data, 4)
     sfat_off = hdr_size
     sfat_hdr_size, node_count = struct.unpack_from("<HH", data, sfat_off + 4)
     sfat_node_start = sfat_off + sfat_hdr_size
@@ -77,7 +75,7 @@ def parse_sarc(data: bytes) -> dict[str, bytes]:
     for i in range(node_count):
         node_off = sfat_node_start + i * 16
         name_hash, name_meta, start, end = struct.unpack_from("<IIII", data, node_off)
-        name_off_bytes = ((name_meta >> 8) & 0xFFFF) * 4
+        name_off_bytes = (name_meta & 0xFFFFFF) * 4
         nstart = sfnt_data_off + name_off_bytes
         nend = data.index(b"\x00", nstart)
         name = data[nstart:nend].decode()

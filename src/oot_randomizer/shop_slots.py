@@ -24,6 +24,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .goods import GoodsEdit
+from .shop_keepers import KeeperEdit, group_by_keeper, keeper_edits
 from .shops import Shelf, ShopError, actor_pack_path, apply_shop_items, shop_actor_name
 
 # Vanilla shelf actors (prefixes) whose slots may be randomized.
@@ -473,12 +475,40 @@ def shop_items_for(assignments: Iterable[tuple[str, str, int]]) -> list[tuple[st
     return items
 
 
-def apply_shop_slots(nup_path: str | Path, zsdic_bytes: bytes,
-                     assignments: Sequence[tuple[str, str, int]]):
+def keeper_goods_for(
+    assignments: Iterable[tuple[str, str, int]],
+) -> dict[str, list[GoodsEdit]]:
+    """GoodsList edits per keeper pack for [(slot name, item, price)].
+
+    Each sold item gets a once-per-seed deal (ootrr `once: true`) in its slot's GoodsList index,
+    through every keeper for the slot's shop and reachable ages. Bombchu and Mask shops have no
+    keeper packs yet, so their slots add no edits.
+    """
+    edits: list[KeeperEdit] = []
+    for name, item, price in assignments:
+        slot = ALL_SHOP_SLOTS[name]
+        for age in slot.ages:
+            try:
+                edits += keeper_edits(slot.shop, age, slot.index, item, price, price)
+            except KeyError:
+                break  # shop has no keepers (Bombchu, Mask)
+    return group_by_keeper(edits)
+
+
+def apply_shop_slots(
+    nup_path: str | Path,
+    zsdic_bytes: bytes,
+    assignments: Sequence[tuple[str, str, int]],
+    *,
+    patcher: Any | None = None,
+):
     """Put the planned shop items on their shelves in a NUP (see shops.apply_shop_items)."""
     items = shop_items_for(assignments)
+    keepers = keeper_goods_for(assignments)
     check_toc_room(nup_path, [item for item, _, _ in items])
     try:
-        return apply_shop_items(nup_path, zsdic_bytes, items)
+        return apply_shop_items(
+            nup_path, zsdic_bytes, items, keepers=keepers, patcher=patcher
+        )
     except KeyError as exc:  # raised while reading, before anything is written
         raise ShopError(f"file missing from the NUP: {exc}") from exc

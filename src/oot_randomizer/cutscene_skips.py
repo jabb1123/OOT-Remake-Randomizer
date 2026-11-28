@@ -4,11 +4,12 @@ Each helper walks the action chain of one entry point and points the event befor
 at the event after it. The rewritten file keeps every event and entry point; only the `next` index of
 the redirected event changes. evfl re-lays out the file on write, so the byte size can shift slightly.
 
-`Opening_Introduction` in `OpeningEvent` runs the whole intro: it stops the BGM, fades out, runs the
-Meet_DekuTree challenge, pans the camera, plays the wake-up demo (Dm_Kokiri_0030), then reaches a skip
-check (Event23). The skip branch (Event24) is the path the game takes when the player presses skip. It
-does the Navi warp, restarts the BGM, and autosaves. `skip_intro_cutscene` points the intro setup
-straight at that branch, so the staging and demo are never reached.
+`OpeningEvent` has two intro entry points. `Opening_LoadingKokiriForest` starts with the intro movie
+(Dm_Kokiri_0000). `Opening_Introduction` runs the wake-up sequence, which ends with the wake-up demo
+(Dm_Kokiri_0030) followed by a skip check (Event23). `skip_intro_cutscene` follows ootrr's intro skip:
+the movie entry is bypassed, the scene transition is replaced by a chain of `HavePlayedEvent.<name> = true`
+writes that lead to the check's fresh-play case, and the BGM suspend switches are forced to their case 0 so
+the music restarts. Any structure mismatch raises `ValueError` rather than producing a broken flow.
 """
 
 from __future__ import annotations
@@ -23,6 +24,13 @@ INTRO_SKIP_SWITCH = "Event23"
 INTRO_SKIP_QUERY = "EventQueryIsEventSkipedMostRecent"
 INTRO_SKIP_CASE = 1
 INTRO_DEMO_EVENT = "Dm_Kokiri_0030"
+INTRO_MOVIE_EVENT = "Dm_Kokiri_0000"
+INTRO_MOVIE_ENTRY_POINT = "Opening_LoadingKokiriForest"
+INTRO_GAME_DATA_ACTOR = "GameDataActor"
+INTRO_GAME_DATA_ACTION = "EventTriggerSetGameDataBool"
+INTRO_BGM_QUERY = "EventQueryIsInGameBgmSuspend"
+INTRO_PLAYED_PREFIX = "HavePlayedEvent."
+INTRO_FLAG_EVENT_PREFIX = "EventIntroSkip"
 
 
 def unlink_transition(data: bytes, entry_point_name: str, demo_event: str) -> bytes:
@@ -61,29 +69,166 @@ def unlink_transition(data: bytes, entry_point_name: str, demo_event: str) -> by
     return data
 
 
-def skip_intro_cutscene(data: bytes) -> bytes:
-    """Redirect the intro setup past the whole Opening_Introduction cutscene.
+def _action_name(event) -> str:
+    return str(event.data.actor_action.v)
 
-    The setup event's `next` is pointed at the skip-check's skip branch. The skipped staging
-    events are left in place but unreachable.
+
+def _event_name(event) -> str | None:
+    params = event.data.params.data if event.data.params else {}
+    return params.get("EventName")
+
+
+def _transition(flow, name: str):
+    """Return the single EventTransition to `name` in the flow."""
+    from evfl.event import ActionEvent
+
+    matches = [
+        e
+        for e in flow.flowchart.events
+        if isinstance(e.data, ActionEvent)
+        and _action_name(e) == "EventTransition"
+        and _event_name(e) == name
+    ]
+    if len(matches) != 1:
+        raise ValueError(
+            f"expected exactly one EventTransition to {name!r}, found {len(matches)}"
+        )
+    return matches[0]
+
+
+def _next_of(event):
+    from evfl.event import ActionEvent
+
+    if not isinstance(event.data, ActionEvent):
+        raise ValueError(f"{event.name} is not an action event")
+    if event.data.nxt.v is None:
+        raise ValueError(f"{event.name} has no next event")
+    return event.data.nxt.v
+
+
+def _case_of(switch, value: int):
+    case = switch.data.cases.get(value)
+    if case is None or case.v is None:
+        raise ValueError(f"{switch.name} has no case {value}")
+    return case.v
+
+
+def _flag_slot(flow):
+    """Return (actor, action) for EventTriggerSetGameDataBool, appending a GameDataActor if absent.
+
+    Mirrors ootrr's `flag_slot`: the new actor copies `params`, `argument_entry_point` from the
+    first actor in the flow.
     """
+    from evfl.actor import Actor
+    from evfl.common import ActorIdentifier, StringHolder
+
+    actors = flow.flowchart.actors
+    for actor in actors:
+        if actor.identifier.name == INTRO_GAME_DATA_ACTOR:
+            for index, action in enumerate(actor.actions):
+                if action.v == INTRO_GAME_DATA_ACTION:
+                    return actor, index
+    base = actors[0]
+    actor = Actor()
+    actor.identifier = ActorIdentifier()
+    actor.identifier.name = INTRO_GAME_DATA_ACTOR
+    actor.actions = [StringHolder(INTRO_GAME_DATA_ACTION)]
+    actor.params = base.params
+    actor.argument_entry_point = base.argument_entry_point
+    actors.append(actor)
+    return actor, 0
+
+
+def _flag_event(flow, slot, name: str, next_event, index: int):
+    """Append an action that writes `HavePlayedEvent.<name> = true`, then continues to `next_event`."""
+    from evfl.container import Container
+    from evfl.event import ActionEvent, Event
+    from evfl.util import make_index, make_rindex
+
+    actor, action_index = slot
+    params = Container()
+    params.data = {
+        "Index": -1,
+        "GameDataName": f"{INTRO_PLAYED_PREFIX}{name}",
+        "Value": True,
+    }
+    body = ActionEvent()
+    body.actor = make_rindex(actor)
+    body.actor_action = make_rindex(actor.actions[action_index])
+    body.params = params
+    body.nxt = make_index(next_event)
+    event = Event()
+    event.name = f"{INTRO_FLAG_EVENT_PREFIX}{index}"
+    event.data = body
+    flow.flowchart.events.append(event)
+    return event
+
+
+def skip_intro_cutscene(data: bytes) -> bytes:
+    """Skip the intro movie and wake-up demo the way ootrr does (movie on, scene on).
+
+    Movie: the `Opening_LoadingKokiriForest` entry starts at the movie transition's `next`.
+    Scene: the single caller of the wake-up demo transition is re-pointed to a chain of
+    `HavePlayedEvent.<name> = true` writes that ends at the skip-check's fresh-play case. Every BGM
+    suspend switch is forced to case 0 so the music restarts. Structure mismatches raise ValueError.
+    """
+
     from evfl import EventFlow
     from evfl.event import ActionEvent, SwitchEvent
     from evfl.util import make_index
 
     flow = EventFlow()
     flow.read(data)
-    events = {e.name: e for e in flow.flowchart.events}
-    setup = events.get(INTRO_SETUP_EVENT)
-    switch = events.get(INTRO_SKIP_SWITCH)
-    if setup is None or switch is None:
-        raise ValueError(f"{INTRO_SETUP_EVENT} or {INTRO_SKIP_SWITCH} missing from event flow")
-    if not isinstance(setup.data, ActionEvent) or not isinstance(switch.data, SwitchEvent):
-        raise ValueError("unexpected event types in the intro chain")
-    if str(switch.data.actor_query.v) != INTRO_SKIP_QUERY:
-        raise ValueError(f"{INTRO_SKIP_SWITCH} is not the skip check")
-    target = switch.data.cases[INTRO_SKIP_CASE].v
-    setup.data.nxt = make_index(target)
+    chart = flow.flowchart
+
+    # Scene skip.
+    scene = _transition(flow, INTRO_DEMO_EVENT)
+    skip_check = _next_of(scene)
+    if (
+        not isinstance(skip_check.data, SwitchEvent)
+        or str(skip_check.data.actor_query.v) != INTRO_SKIP_QUERY
+    ):
+        raise ValueError(f"{INTRO_DEMO_EVENT} does not lead to {INTRO_SKIP_QUERY}")
+    fresh = _case_of(skip_check, 0)
+
+    callers = [
+        e
+        for e in chart.events
+        if isinstance(e.data, ActionEvent) and e.data.nxt.v is scene
+    ]
+    referenced = [e for e in chart.entry_points if e.main_event.v is scene]
+    if len(callers) != 1 or referenced:
+        raise ValueError(
+            f"expected one caller and no entry point for {INTRO_DEMO_EVENT}"
+        )
+    caller = callers[0]
+
+    slot = _flag_slot(flow)
+    # Chain is caller -> [movie flag] -> scene flag -> fresh, matching ootrr's order.
+    head = fresh
+    for index, name in reversed(list(enumerate([INTRO_MOVIE_EVENT, INTRO_DEMO_EVENT]))):
+        head = _flag_event(flow, slot, name, head, index)
+    caller.data.nxt = make_index(head)
+
+    # Movie skip.
+    movie = _transition(flow, INTRO_MOVIE_EVENT)
+    entries = [e for e in chart.entry_points if e.main_event.v is movie]
+    if len(entries) != 1:
+        raise ValueError(
+            f"expected one entry point starting at {INTRO_MOVIE_EVENT}, found {len(entries)}"
+        )
+    entries[0].main_event.v = _next_of(movie)
+
+    # BGM suspend switches take their case 0 path on the skip, restarting the music.
+    for e in chart.events:
+        if (
+            isinstance(e.data, SwitchEvent)
+            and str(e.data.actor_query.v) == INTRO_BGM_QUERY
+        ):
+            default = _case_of(e, 0)
+            for case in e.data.cases.values():
+                case.v = default
+
     out = io.BytesIO()
     flow.write(out)
     return out.getvalue()

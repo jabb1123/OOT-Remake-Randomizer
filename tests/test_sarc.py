@@ -83,6 +83,27 @@ class SarcRoundTripTests(unittest.TestCase):
             read_sarc(b"Yaz0" + b"\x00" * 32)
 
 
+class ParseSarcOffsetTests(unittest.TestCase):
+    """game_data.parse_sarc must read the same bytes the writer stored."""
+
+    FILES = {
+        "a/one.bin": b"\x01\x02\x03",
+        "b.txt": b"hello",
+        "a/one.bin.x": b"zz",
+    }
+
+    def test_parse_returns_each_file_intact(self):
+        from oot_randomizer.game_data import parse_sarc
+
+        self.assertEqual(parse_sarc(write_sarc(self.FILES)), self.FILES)
+
+    def test_parse_rejects_non_sarc(self):
+        from oot_randomizer.game_data import GameDataError, parse_sarc
+
+        with self.assertRaises(GameDataError):
+            parse_sarc(b"Yaz0" + b"\x00" * 32)
+
+
 class RealPackRoundTripTests(unittest.TestCase):
     def setUp(self):
         self.samples = sorted(SAMPLE_DIR.glob("*.pack")) if SAMPLE_DIR.is_dir() else []

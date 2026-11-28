@@ -59,6 +59,9 @@ import test_shops as ts  # noqa: E402
 import test_skulltula as tsk  # noqa: E402
 import test_stone_gates as tsg  # noqa: E402
 
+# Repo-local .bfevfl.zs dumps (tmp/flows); tsg.RAW_DIR points at a machine-specific path.
+FLOW_DUMP_DIR = Path(__file__).resolve().parent.parent / "tmp" / "flows"
+
 SHOP_DATA = Path(r"C:\Users\jabb1123\.copilot\session-state\aa09e5ec-62eb-4ee7-bbd4-90178d07a405\files\shop_data.json")
 WALLETS = ("Item_Wallet_Medium", "Item_Wallet_Large")
 MAJORS = MAJOR_ITEM_ACTORS | set(SONG_SLOTS.values())
@@ -540,6 +543,44 @@ def item_pack(item: str) -> bytes:
     return ts.make_pack(_rename(ts.ITEM_FILES, "Item_Thing", item))
 
 
+KEEPERS = (
+    "Npc_Kokiri_001_Shop_Adult",
+    "Npc_Kokiri_001_Shop_Child",
+    "Npc_Kokiri_001_Shop_Child_ShortStock",
+    "Npc_Goron_011_Shop_Adult",
+    "Npc_Goron_011_Shop_Child",
+    "Npc_Zora_011_Shop_Adult",
+    "Npc_Zora_011_Shop_Child",
+    "Npc_Hylia_018_Shop_Adult",
+    "Npc_Hylia_018_Shop_Child",
+    "Npc_Hylia_020_Shop_Adult",
+    "Npc_Hylia_020_Shop_Child",
+)
+SHARED_SHOP_PARAM = (
+    "Component/ShopParam/Npc_Hylia_020_Shop.game__component__ShopParam.bgyml"
+)
+
+
+def keeper_pack(keeper: str) -> bytes:
+    """Keeper pack: an ActorParam (no ShopRef) and the shared 8-slot ShopParam."""
+    goods = [
+        {
+            "Actor": "",
+            "PriceOffset": 0,
+            "StockNum": -1,
+            "ConditionalPriceOffsetList": [],
+            "Release": {"IsCheckReleaseGameData": True, "IsCheckSoldOutGameData": True},
+        }
+        for _ in range(8)
+    ]
+    return ts.make_pack(
+        {
+            f"Actor/{keeper}{ts.AP}.bgyml": {"Components": {}},
+            SHARED_SHOP_PARAM: {"GoodsList": goods},
+        }
+    )
+
+
 def rsdb_tables() -> dict[str, bytes]:
     out = {}
     for kind, data in ts.rsdb_tables().items():
@@ -624,9 +665,13 @@ SCENES = {
 SHOP_PLAN = [("Kokiri Shop Slot 0", "Item_Hookshot", 150), ("Bazaar Slot 6", "Item_Range_Bow", 35)]
 
 
+REAL_ZSDIC = Path(__file__).resolve().parent.parent / "ZsDic.pack"
+
+
 def build_shop_nup(tmp: Path) -> tuple[Path, bytes]:
-    zsdic, did = ts.train_dicts()
+    zsdic = REAL_ZSDIC.read_bytes()
     dicts = _load_dicts_from_sarc(zsdic)
+    did = min(dicts)
     cctx = zstandard.ZstdCompressor(dict_data=zstandard.ZstdCompressionDict(dicts[did]))
     tables = rsdb_tables()
 
@@ -634,6 +679,8 @@ def build_shop_nup(tmp: Path) -> tuple[Path, bytes]:
         t = {f"romfs/Pack/Actor/{TEMPLATE}.pack.zs": cctx.compress(template_pack())}
         for item in ITEMS:
             t[f"romfs/Pack/Actor/{item}.pack.zs"] = cctx.compress(item_pack(item))
+        for keeper in KEEPERS:
+            t[f"romfs/Pack/Actor/{keeper}.pack.zs"] = cctx.compress(keeper_pack(keeper))
         sizes = {}
         for scene, shops in SCENES.items():
             data = kokiri_child_scene() if shops is None else simple_scene(shops, f"Work/Banc/{scene}.bcett.json")
@@ -642,17 +689,16 @@ def build_shop_nup(tmp: Path) -> tuple[Path, bytes]:
         for kind, data in tables.items():
             t[f"romfs/RSDB/{kind}.{product}.rstbl.byml.zs"] = cctx.compress(data)
             sizes[f"RSDB/{kind}.{product}.rstbl.byml"] = 8192
-        if tsk.RAW_FLOW.exists():
-            t["romfs/Event/EventFlow/GatheringTokenGold.bfevfl.zs"] = cctx.compress(tsk.RAW_FLOW.read_bytes())
-            sizes["Event/EventFlow/GatheringTokenGold.bfevfl"] = 65536
-        if tso.RAW_FLOW.exists():
-            t["romfs/Event/EventFlow/DisplayShop.bfevfl.zs"] = cctx.compress(tso.RAW_FLOW.read_bytes())
-            sizes["Event/EventFlow/DisplayShop.bfevfl"] = 262144
-        for flow_name in set(STONE_GATE_FLOWS) | set(STONE_SLOT_FLOWS) | set(POUCH_ADD_FLOWS):
-            path = tsg.RAW_DIR / flow_name.removesuffix(".zs")
-            if path.exists():
-                t[f"romfs/Event/EventFlow/{flow_name}"] = cctx.compress(path.read_bytes())
-                sizes[f"Event/EventFlow/{flow_name.removesuffix('.zs')}"] = 262144
+        for flow_name in (
+            {"GatheringTokenGold.bfevfl.zs", "DisplayShop.bfevfl.zs"}
+            | set(STONE_GATE_FLOWS)
+            | set(STONE_SLOT_FLOWS)
+            | set(POUCH_ADD_FLOWS)
+        ):
+            # Every flow the patch path reads must be in the fixture, or the patch fails for the wrong reason.
+            path = FLOW_DUMP_DIR / flow_name
+            t[f"romfs/Event/EventFlow/{flow_name}"] = path.read_bytes()
+            sizes[f"Event/EventFlow/{flow_name.removesuffix('.zs')}"] = 262144
         t[f"romfs/System/Resource/ResourceSizeTable.{product}.rsizetable.zs"] = \
             zstandard.ZstdCompressor().compress(ts._restbl(sizes))
         t[f"romfs/GameData/{GAME_DATA_LIST}"] = cctx.compress(game_data_list())

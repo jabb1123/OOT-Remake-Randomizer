@@ -814,6 +814,15 @@ class ShopApplyResult:
     scenes: dict[str, list[list[int]]] = field(default_factory=dict)  # filename -> changed actors per copy
     restbl_tables_written: int = 0
     restbl_entries_grown: int = 0
+    keepers_written: list[str] = field(default_factory=list)
+
+
+def _keeper_pack_bytes(
+    data: bytes, keeper: str, edits: list[Any], split: bool, apply: Callable[..., Any]
+) -> bytes:
+    """Apply keeper GoodsList edits to one decompressed keeper pack (SARC in, SARC out)."""
+    files = read_sarc(data)
+    return write_sarc(apply(files, keeper, edits, split=split))
 
 
 def _resolve(r: Any, romfs_dir: int, path: str) -> int | None:
@@ -892,13 +901,32 @@ def _find_by_name(r: Any, romfs_dir: int, filename: str) -> list[int]:
     return hits
 
 
-def apply_shop_items(nup_path: str | Path, zsdic_bytes: bytes,
-                     items: Sequence[tuple[str, int, Any]], *,
-                     template: str = DEFAULT_TEMPLATE,
-                     package_index: int | None = None,
-                     name_for: Callable[[str], str] = shop_actor_name,
-                     set_actor: Callable[..., bytes] = set_shelf_item) -> ShopApplyResult:
+def _overlay_view(reader: Any, patcher: Any | None) -> Any:
+    """Reader whose file reads see a staged patcher's edits; the plain reader otherwise."""
+    staged = getattr(patcher, "staged", None)
+    if staged is None:
+        return reader
+    from .staged_reader import StagedReader
+
+    return StagedReader(reader, staged)
+
+
+def apply_shop_items(
+    nup_path: str | Path,
+    zsdic_bytes: bytes,
+    items: Sequence[tuple[str, int, Any]],
+    *,
+    template: str = DEFAULT_TEMPLATE,
+    package_index: int | None = None,
+    name_for: Callable[[str], str] = shop_actor_name,
+    set_actor: Callable[..., bytes] = set_shelf_item,
+    keepers: Mapping[str, Sequence[Any]] | None = None,
+    patcher: Any | None = None,
+) -> ShopApplyResult:
     """Put custom shop items on shelves in a NUP, in place.
+
+    patcher: a NupChestPatcher or StagedNupPatcher that performs the writes. Defaults to a
+    NupChestPatcher on nup_path. Reads still come from nup_path, the source container.
 
     items: [(item_actor, price, shelf_selector)], where shelf_selector is a Shelf, a
     (scene, select[, allow_multiple]) tuple or a list of them; `scene` is the bcett file name
@@ -906,16 +934,21 @@ def apply_shop_items(nup_path: str | Path, zsdic_bytes: bytes,
     name_for gives each clone's actor name; set_actor(bytes, select, name, allow_multiple=,
     changed=) writes it into a scene (the heart pickups use their own placement check). Shelf
     and heart actors of items that are not regular shop stock are then raised by ITEM_LIFT_Y.
+    keepers: {keeper pack: [GoodsEdit]}, the GoodsList writes from shop_slots.keeper_goods_for.
 
     Everything is read and validated first. Then, in order: (1) new packs are added with
     add_files (it rewrites the whole TOC and may relocate meta blocks, so it runs before
     anything that appends extents or caches TOC positions); (2) RSDB tables of every package
-    and (3) the shelf bcetts are rewritten via NupChestPatcher.replace_file; (4) RESTBL sizes
-    are inserted for the new packs and (5) grown for the rewritten files.
+    and (3) the shelf bcetts are rewritten via NupChestPatcher.replace_file; (4) keeper packs
+    get their GoodsList edits; (5) RESTBL sizes are inserted for the new packs and (6) grown
+    for the rewritten files.
     """
 
     from nup.read import NupReader
-    from .nup_files import add_files
+    from .shop_goods import apply_keeper_goods
+    from .shop_keepers import SPLIT_KEEPER
+
+    keepers = dict(keepers or {})
 
     nup_path = Path(nup_path)
     dicts = _load_dicts_from_sarc(zsdic_bytes)
@@ -923,7 +956,8 @@ def apply_shop_items(nup_path: str | Path, zsdic_bytes: bytes,
     if not plan:
         raise ShopError("no shop items given")
 
-    with NupReader(str(nup_path)) as r:
+    with NupReader(str(nup_path)) as nup_r:
+        r = _overlay_view(nup_r, patcher)
         if package_index is None:
             target, reason = choose_pack_package(r)
         else:
@@ -976,15 +1010,27 @@ def apply_shop_items(nup_path: str | Path, zsdic_bytes: bytes,
                         data, shelf, new_name, set_actor, lift=lift
                     )
 
+        # Keeper dry run: resolve each keeper's ShopParam and reject shared-file conflicts.
+        if keepers:
+            from .shop_goods import shop_ref, shop_param_file, SHARED_SHOP
+            from .shop_keepers import shared_goods_conflicts
+
+            shared: dict[str, str] = {}
+            for keeper in keepers:
+                files = read_sarc(read_file(actor_pack_path(keeper)))
+                shared[keeper] = shop_ref(files, keeper) or shop_param_file(SHARED_SHOP)
+            shared_goods_conflicts(keepers, shared)
+
     result = ShopApplyResult(package_index=target, package_reason=reason, actors=actors)
 
     # (1) new packs
     new_files = [(a.romfs_path, a.pack_zs) for a in actors if a.romfs_path not in existing]
+    if patcher is None:
+        patcher = NupChestPatcher(nup_path, zsdic_bytes)
     if new_files:
-        add_files(nup_path, target, new_files, codec="raw")
+        patcher.add_files(target, new_files)
         result.added_files = [p for p, _ in new_files]
 
-    patcher = NupChestPatcher(nup_path, zsdic_bytes)
     for a in actors:
         if a.romfs_path in existing:
             patcher.replace_file(a.romfs_path.rsplit("/", 1)[-1], lambda _d, pack=a.pack: pack)
@@ -1022,9 +1068,29 @@ def apply_shop_items(nup_path: str | Path, zsdic_bytes: bytes,
         patcher.replace_file(filename, transform)
         result.scenes[filename] = per_copy
 
-    # (4) + (5) resource size table
+    # (4) keeper GoodsLists; the Kakariko adult keeper is split first (shop_goods.split_keeper)
+    for keeper, group in sorted(keepers.items()):
+        split = keeper == SPLIT_KEEPER
+        patcher.replace_file(
+            f"{keeper}.pack.zs",
+            lambda data, k=keeper, e=list(group), s=split: _keeper_pack_bytes(
+                data, k, e, s, apply_keeper_goods
+            ),
+        )
+        result.keepers_written.append(keeper)
+
+    # (5) + (6) resource size table
+    copies = {}
+    if keepers and SPLIT_KEEPER in keepers:
+        from .shop_goods import SHARED_SHOP, shop_param_file
+
+        copies[shop_param_file(SPLIT_KEEPER).removesuffix(".zs")] = shop_param_file(
+            SHARED_SHOP
+        ).removesuffix(".zs")
     result.restbl_tables_written = patcher.add_resource_sizes(
         {a.resource_path: a.restbl_size for a in actors},
-        new_paths={a.resource_path for a in actors})
+        new_paths={a.resource_path for a in actors},
+        copies=copies,
+    )
     result.restbl_entries_grown = patcher.update_resource_size_tables()
     return result

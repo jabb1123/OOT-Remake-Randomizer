@@ -1,5 +1,6 @@
 """Tests for the optional intro-cutscene skip flag."""
 
+import os
 import unittest
 from pathlib import Path
 
@@ -16,9 +17,12 @@ from oot_randomizer.cutscene_skips import (
 from oot_randomizer.config import RandomizerConfig
 
 RAW_DIR = Path(
-    r"C:\Users\jabb1123\.copilot\session-state\aa09e5ec-62eb-4ee7-bbd4-90178d07a405\files\raw"
+    os.environ.get(
+        "OOT_RAW_EVENT_DIR",
+        Path(__file__).resolve().parent.parent / "tmp" / "events" / "raw",
+    )
 )
-RAW_OPENING = RAW_DIR / "OpeningEvent.bfevfl"
+RAW_OPENING = RAW_DIR / "OpeningEvent.bfevfl.zs.raw"
 
 
 def _entry_names(data: bytes) -> list[str]:
@@ -56,13 +60,14 @@ def _chain_events(data: bytes, entry_name: str) -> list[str]:
     return names
 
 
-
 class IntroSkipFlagTests(unittest.TestCase):
     def test_skip_is_off_by_default(self):
         self.assertFalse(RandomizerConfig().skip_intro)
 
     def test_cli_flag_enables_skip(self):
-        args = build_parser().parse_args(["randomize", "--rom", "game.nup", "--skip-intro"])
+        args = build_parser().parse_args(
+            ["randomize", "--rom", "game.nup", "--skip-intro"]
+        )
         self.assertTrue(args.skip_intro)
 
     def test_cli_skip_is_off_without_flag(self):
@@ -85,34 +90,75 @@ class IntroSkipCutsceneTests(unittest.TestCase):
     def test_intro_chain_reaches_demo_without_patch(self):
         self.assertIn("Event5", _chain_events(self.raw, INTRO_ENTRY_POINT))
 
-    def test_patched_intro_skips_staging_and_demo(self):
-        chain = _chain_events(self.patched, INTRO_ENTRY_POINT)
-        for skipped in ("Event8", "Event32", "Event27", "Event5", "Event22", "Event16"):
-            self.assertNotIn(skipped, chain)
-        self.assertEqual(chain[:4], ["Event13", "Event9", "Event24", "Event17"])
-
-    def test_patched_intro_keeps_post_skip_bgm_and_autosave(self):
-        chain = _chain_events(self.patched, INTRO_ENTRY_POINT)
-        self.assertIn("Event4", chain)
-        self.assertIn("Event12", chain)
-
-    def test_loading_entry_point_is_untouched(self):
-        self.assertEqual(
-            _chain_events(self.patched, "Opening_LoadingKokiriForest"),
-            _chain_events(self.raw, "Opening_LoadingKokiriForest"),
+    def test_movie_entry_starts_after_movie(self):
+        flow = EventFlow()
+        flow.read(self.patched)
+        entry = next(
+            e
+            for e in flow.flowchart.entry_points
+            if e.name == "Opening_LoadingKokiriForest"
         )
+        self.assertEqual(entry.main_event.v.name, "Event18")
+
+    def test_scene_caller_routes_through_flag_chain(self):
+        flow = EventFlow()
+        flow.read(self.patched)
+        names = {e.name: e for e in flow.flowchart.events}
+        scene = names["Event5"]
+        callers = [
+            e
+            for e in flow.flowchart.events
+            if isinstance(e.data, ActionEvent) and e.data.nxt.v is scene
+        ]
+        self.assertEqual(callers, [])
+        names_by = {e.name: e for e in flow.flowchart.events}
+        head = next(
+            e
+            for e in flow.flowchart.events
+            if isinstance(e.data, ActionEvent)
+            and e.data.nxt.v is not None
+            and e.data.nxt.v.name == "EventIntroSkip0"
+        )
+        first = head.data.nxt.v
+        second = first.data.nxt.v
+        self.assertEqual(
+            [
+                first.data.params.data["GameDataName"],
+                second.data.params.data["GameDataName"],
+            ],
+            ["HavePlayedEvent.Dm_Kokiri_0000", "HavePlayedEvent.Dm_Kokiri_0030"],
+        )
+        self.assertEqual(second.data.nxt.v.name, "Event25")
+        self.assertEqual(names_by["Event5"].data.nxt.v.name, "Event23")
+
+    def test_bgm_switches_forced_to_case_zero(self):
+        from evfl.event import SwitchEvent
+
+        flow = EventFlow()
+        flow.read(self.patched)
+        for e in flow.flowchart.events:
+            if (
+                isinstance(e.data, SwitchEvent)
+                and str(e.data.actor_query.v) == "EventQueryIsInGameBgmSuspend"
+            ):
+                self.assertEqual({c.v.name for c in e.data.cases.values()}, {"Event4"})
+
+    def test_loading_entry_point_skips_movie_only(self):
+        # The movie transition is bypassed; everything after it is still reachable.
+        patched = _chain_events(self.patched, "Opening_LoadingKokiriForest")
+        self.assertNotIn("Event3", patched)
+        self.assertIn("Event18", patched)
 
     def test_layout_keeps_entry_points_and_events(self):
-        self.assertEqual(len(_all_events(self.patched)), len(_all_events(self.raw)))
-        self.assertEqual(
-            _entry_names(self.patched),
-            _entry_names(self.raw),
-        )
+        self.assertEqual(_entry_names(self.patched), _entry_names(self.raw))
+        self.assertEqual(len(_all_events(self.patched)), len(_all_events(self.raw)) + 2)
 
-    def test_patch_is_idempotent(self):
-        self.assertEqual(skip_intro_cutscene(self.patched), self.patched)
+    def test_second_patch_fails_loudly(self):
+        # The caller of the scene transition was already rerouted, so a second pass must not
+        # silently stack another flag chain.
+        with self.assertRaises(ValueError):
+            skip_intro_cutscene(self.patched)
 
 
 if __name__ == "__main__":
     unittest.main()
-

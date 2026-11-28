@@ -353,6 +353,12 @@ def _find_nup_path(r: "NupReader", dir_index: int, filename: str, prefix: str = 
 
 
 _RESTBL_NAME_LEN = 160
+# ootrr rsizetable.rs / staging.rs: slack added to each grown RESTBL entry.
+RESTBL_MARGIN = 0x400
+
+
+def _align32(n: int) -> int:
+    return (n + 31) & ~31
 
 
 def _restbl_entry_offset(table: bytes, resource_path: str) -> int | None:
@@ -417,6 +423,8 @@ def restbl_set_sizes(table: bytes, sizes: dict[str, int],
         crc = zlib.crc32(encoded)
         if crc in crc_index and path not in new_paths:
             crc_entries[crc_index[crc]] = (crc, size)
+        elif crc in crc_index and crc_entries[crc_index[crc]][1] == size:
+            continue  # already recorded by an earlier run for this same path
         elif crc in crc_index or crc in new_crcs:
             if len(encoded) >= name_len:
                 raise NupPatchError(f"RESTBL path too long for name table: {path!r}")
@@ -453,6 +461,111 @@ class ChestSwapResult:
     new_extent_size: int
 
 
+def _apply_chest_swaps(
+    byml: bytearray,
+    swap_map: dict[str, str],
+    target_entries: list[dict],
+) -> tuple[int, list[dict], int]:
+    """Swap chest Drop__DropActor items in a decompressed bcett BYML, in place.
+
+    Returns (chests_found, swaps_applied, patched_count). Dynamic hashes are cloned per chest.
+    """
+    chests = _walk_byml_chests(bytes(byml))
+    swaps_applied: list[dict] = []
+    patched_count = 0
+
+    target_by_room: dict[int, list[dict]] = {}
+    for entry in target_entries:
+        room_index = entry.get("room_index")
+        if room_index is not None:
+            target_by_room.setdefault(room_index, []).append(entry)
+
+    # Build a string→index lookup from the BYML's own string table
+    _, _, hk_off, st_off, _ = struct.unpack_from("<2sHIII", byml, 0)
+
+    def u24(o: int) -> int:
+        return int.from_bytes(byml[o : o + 3], "little")
+
+    def u32(o: int) -> int:
+        return struct.unpack_from("<I", byml, o)[0]
+
+    def read_str_arr(off: int) -> list[str]:
+        count = u24(off + 1)
+        result = []
+        for i in range(count):
+            rel = u32(off + 4 + i * 4)
+            abs_ = off + rel
+            if abs_ < len(byml):
+                end = byml.index(b"\x00", abs_)
+                result.append(byml[abs_:end].decode(errors="replace"))
+        return result
+
+    str_table = read_str_arr(st_off)
+    hash_key_names = read_str_arr(hk_off)
+    wanted = list(swap_map.values()) + [
+        str(t["replacement_item"]) for t in target_entries if t.get("replacement_item")
+    ]
+    str_table = _extend_string_table(byml, str_table, wanted)
+    str_to_idx = {s: i for i, s in enumerate(str_table)}
+
+    used_targets: set[int] = set()
+    for chest_order, chest in enumerate(chests):
+        replacement = None
+        if target_entries:
+            applicable = []
+            for t_idx, target in enumerate(target_entries):
+                if t_idx in used_targets:
+                    continue
+                room_index = target.get("room_index")
+                check_index = target.get("check_index")
+                if target.get("chest_order") is not None:
+                    if chest_order != target["chest_order"]:
+                        continue
+                elif room_index is not None:
+                    if chest.room_index != room_index:
+                        continue
+                elif check_index is not None and chest_order != check_index:
+                    continue
+                if target.get("vanilla_item") and chest.vanilla_drop != target.get(
+                    "vanilla_item"
+                ):
+                    continue
+                applicable.append((t_idx, str(target.get("replacement_item", ""))))
+            if applicable:
+                used_targets.add(applicable[0][0])
+                replacement = applicable[0][1]
+            else:
+                continue
+        if replacement is None:
+            replacement = swap_map.get(chest.vanilla_drop)
+        if replacement is None:
+            continue
+        if replacement not in str_to_idx:
+            raise NupPatchError(
+                f"Replacement item {replacement!r} not in this file's string table. "
+                "It must already be a string present in the bcett file."
+            )
+        new_idx = str_to_idx[replacement]
+        # The BYML writer dedupes identical Dynamic hashes, so give this chest its own copy.
+        while len(byml) % 4:
+            byml.append(0)
+        clone_off = len(byml)
+        byml += _dynamic_hash_for_swap(
+            byml, chest.dynamic_offset, hash_key_names, new_idx
+        )
+        struct.pack_into("<I", byml, chest.dynamic_ptr_offset, clone_off)
+        swaps_applied.append(
+            {
+                "chest": chest.gyaml,
+                "room": chest.room_index,
+                "vanilla": chest.vanilla_drop,
+                "replacement": replacement,
+            }
+        )
+        patched_count += 1
+    return len(chests), swaps_applied, patched_count
+
+
 class NupChestPatcher:
     """Patches Drop__DropActor fields in bcett placement files inside a NUP copy.
 
@@ -474,6 +587,32 @@ class NupChestPatcher:
         self._dicts = _load_dicts_from_sarc(zsdic_pack)
         # romfs resource path (without .zs) -> (original decompressed size, patched size)
         self.size_changes: dict[str, tuple[int, int]] = {}
+        self._base_lens: dict[str, int] = {}
+        # RESTBL size word per (table file index, resource) before any growth was applied.
+        self._grown_base: dict[tuple[int, str], int] = {}
+
+    def _base_len(self, resource_path: str) -> int:
+        """Decompressed length of the first copy of a romfs file in the untouched source NUP."""
+        if resource_path in self._base_lens:
+            return self._base_lens[resource_path]
+        length = self._read_base_len(resource_path)
+        self._base_lens[resource_path] = length
+        return length
+
+    def _read_base_len(self, resource_path: str) -> int:
+        filename = resource_path.rsplit("/", 1)[-1]
+        r = NupReader(str(self.nup_path))
+        try:
+            for pkg in r.packages:
+                ref = _find_nup_file(r, pkg.romfs_dir, filename)
+                if ref is not None:
+                    raw = r.read_file(ref.index)
+                    break
+            else:
+                raise NupPatchError(f"{filename!r} not found in NUP romfs")
+        finally:
+            r.close()
+        return len(_decompress(raw, self._dicts)) if _is_zstd_frame(raw) else len(raw)
 
     def _write_extent(self, file_indices: list[int], data: bytes) -> int:
         """Append `data` as a new raw extent and repoint the given TOC file entries at it."""
@@ -547,11 +686,19 @@ class NupChestPatcher:
                     recompressed = zstd.ZstdCompressor(level=19).compress(patched)
                 else:
                     recompressed = _recompress(patched, self._dicts, dict_id)
-            self._write_extent(indices, recompressed)
             key = path.removesuffix(".zs")
-            prev_orig = self.size_changes.get(key, (len(original), 0))[0]
+            prev_orig = self.size_changes.get(key, (self._base_len(path), 0))[0]
+            self._write_extent(indices, recompressed)
             self.size_changes[key] = (prev_orig, len(patched))
         return len(groups)
+
+    def add_files(
+        self, package_index: int, files: list[tuple[str, bytes]]
+    ) -> list[int]:
+        """Add raw romfs files to a package in place; rewrites the TOC (see nup_files.add_files)."""
+        from .nup_files import add_files
+
+        return add_files(self.nup_path, package_index, files, codec="raw")
 
     def read_file(self, filename: str) -> bytes:
         """Return the decompressed bytes of a romfs file, read from the first package that has it."""
@@ -591,24 +738,36 @@ class NupChestPatcher:
             if table[:6] != b"RESTBL":
                 continue
             for path, (orig_len, new_len) in self.size_changes.items():
-                growth = new_len - orig_len
-                size_off = _restbl_entry_offset(table, path)
-                if growth <= 0 or size_off is None:
+                if new_len <= orig_len:
                     continue
-                current = struct.unpack_from("<I", table, size_off)[0]
-                struct.pack_into("<I", table, size_off, (current + growth + 31) & ~31)
+                size_off = _restbl_entry_offset(table, path)
+                if size_off is None:
+                    continue
+                key = (file_index, path)
+                if key not in self._grown_base:
+                    self._grown_base[key] = struct.unpack_from("<I", table, size_off)[0]
+                growth = (
+                    _align32(new_len) - _align32(orig_len) + _align32(RESTBL_MARGIN)
+                )
+                struct.pack_into("<I", table, size_off, self._grown_base[key] + growth)
                 updated += 1
             self._write_extent([file_index], zstd.ZstdCompressor(level=19).compress(bytes(table)))
         return updated
 
-    def add_resource_sizes(self, sizes: dict[str, int],
-                           new_paths: set[str] | frozenset[str] = frozenset()) -> int:
+    def add_resource_sizes(
+        self,
+        sizes: dict[str, int],
+        new_paths: set[str] | frozenset[str] = frozenset(),
+        copies: dict[str, str] | None = None,
+    ) -> int:
         """Set (and insert if missing) RESTBL sizes in every package's ResourceSizeTable.
 
         `sizes` maps resource paths without .zs (e.g. "Pack/Actor/X.pack") to sizes;
-        see restbl_set_sizes for `new_paths`. Returns the number of tables rewritten.
+        see restbl_set_sizes for `new_paths`. `copies` maps a new path to a source path whose
+        size it takes (ootrr split.rs size()); the source must already be in the table.
+        Returns the number of tables rewritten.
         """
-        if not sizes:
+        if not sizes and not copies:
             return 0
         r = NupReader(str(self.nup_path))
         try:
@@ -626,7 +785,17 @@ class NupChestPatcher:
             table = zstd.ZstdDecompressor().decompress(raw, max_output_size=1 << 28)
             if table[:6] != b"RESTBL":
                 continue
-            table = restbl_set_sizes(table, sizes, new_paths)
+            table_sizes = dict(sizes)
+            for dst, src in (copies or {}).items():
+                if dst in table_sizes:
+                    continue
+                src_off = _restbl_entry_offset(table, src)
+                if src_off is None:
+                    raise NupPatchError(
+                        f"RESTBL has no size for {src!r} to copy to {dst!r}"
+                    )
+                table_sizes[dst] = struct.unpack_from("<I", table, src_off)[0]
+            table = restbl_set_sizes(table, table_sizes, new_paths)
             self._write_extent([file_index], zstd.ZstdCompressor(level=19).compress(table))
             written += 1
         return written
@@ -691,102 +860,20 @@ class NupChestPatcher:
         orig_len = len(byml)
 
         # --- Scan chests and apply swaps ---
-        chests = _walk_byml_chests(bytes(byml))
-        swaps_applied: list[dict] = []
-        patched_count = 0
-
-        target_entries = target_replacements or []
-        target_by_room: dict[int, list[dict]] = {}
-        for entry in target_entries:
-            room_index = entry.get("room_index")
-            if room_index is not None:
-                target_by_room.setdefault(room_index, []).append(entry)
-
-        # Build a string→index lookup from the BYML's own string table
-        _, _, hk_off, st_off, _ = struct.unpack_from("<2sHIII", byml, 0)
-
-        def u24(o: int) -> int: return int.from_bytes(byml[o:o+3], "little")
-        def u32(o: int) -> int: return struct.unpack_from("<I", byml, o)[0]
-
-        def read_str_arr(off: int) -> list[str]:
-            count = u24(off + 1)
-            result = []
-            for i in range(count):
-                rel = u32(off + 4 + i * 4)
-                abs_ = off + rel
-                if abs_ < len(byml):
-                    end = byml.index(b"\x00", abs_)
-                    result.append(byml[abs_:end].decode(errors="replace"))
-            return result
-
-        str_table = read_str_arr(st_off)
-        hash_key_names = read_str_arr(hk_off)
-        wanted = list(swap_map.values()) + [
-            str(t["replacement_item"]) for t in target_entries if t.get("replacement_item")
-        ]
-        str_table = _extend_string_table(byml, str_table, wanted)
-        str_to_idx = {s: i for i, s in enumerate(str_table)}
-
-        used_targets: set[int] = set()
-        for chest_order, chest in enumerate(chests):
-            replacement = None
-            if target_entries:
-                applicable = []
-                for t_idx, target in enumerate(target_entries):
-                    if t_idx in used_targets:
-                        continue
-                    room_index = target.get("room_index")
-                    check_index = target.get("check_index")
-                    if target.get("chest_order") is not None:
-                        if chest_order != target["chest_order"]:
-                            continue
-                    elif room_index is not None:
-                        if chest.room_index != room_index:
-                            continue
-                    elif check_index is not None and chest_order != check_index:
-                        continue
-                    if target.get("vanilla_item") and chest.vanilla_drop != target.get("vanilla_item"):
-                        continue
-                    applicable.append((t_idx, str(target.get("replacement_item", ""))))
-                if applicable:
-                    used_targets.add(applicable[0][0])
-                    replacement = applicable[0][1]
-                else:
-                    continue
-            if replacement is None:
-                replacement = swap_map.get(chest.vanilla_drop)
-            if replacement is None:
-                continue
-            if replacement not in str_to_idx:
-                raise NupPatchError(
-                    f"Replacement item {replacement!r} not in this file's string table. "
-                    "It must already be a string present in the bcett file."
-                )
-            new_idx = str_to_idx[replacement]
-            # The BYML writer dedupes identical Dynamic hashes, so give this chest its own copy.
-            while len(byml) % 4:
-                byml.append(0)
-            clone_off = len(byml)
-            byml += _dynamic_hash_for_swap(byml, chest.dynamic_offset, hash_key_names, new_idx)
-            struct.pack_into("<I", byml, chest.dynamic_ptr_offset, clone_off)
-            swaps_applied.append({
-                "chest": chest.gyaml,
-                "room": chest.room_index,
-                "vanilla": chest.vanilla_drop,
-                "replacement": replacement,
-            })
-            patched_count += 1
+        chests_found, swaps_applied, patched_count = _apply_chest_swaps(
+            byml, swap_map, target_replacements or []
+        )
 
         # --- Recompress and write ---
         new_compressed = _recompress(bytes(byml), self._dicts, orig_dict_id, compress_level)
-        new_extent_offset = self._write_extent(file_indices, new_compressed)
         key = resource_path.removesuffix(".zs")
-        prev_orig = self.size_changes.get(key, (orig_len, 0))[0]
+        prev_orig = self.size_changes.get(key, (self._base_len(resource_path), 0))[0]
+        new_extent_offset = self._write_extent(file_indices, new_compressed)
         self.size_changes[key] = (prev_orig, len(byml))
 
         return ChestSwapResult(
             scene_file=scene_bcett_filename,
-            chests_found=len(chests),
+            chests_found=chests_found,
             chests_patched=patched_count,
             swaps=swaps_applied,
             new_extent_offset=new_extent_offset,

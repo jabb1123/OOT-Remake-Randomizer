@@ -146,13 +146,26 @@ def heart_pack_names(assignments: Iterable[tuple[str, str]]) -> list[str]:
     return [heart_actor_name(item) for item, _, _ in heart_items_for(assignments)]
 
 
-def apply_heart_pickups(nup_path: Any, zsdic_bytes: bytes, assignments: Sequence[tuple[str, str]]):
+def apply_heart_pickups(
+    nup_path: Any,
+    zsdic_bytes: bytes,
+    assignments: Sequence[tuple[str, str]],
+    *,
+    patcher: Any | None = None,
+):
     """Clone Obj_Heart_Piece for each item and point the planned pieces at it (in place)."""
     items = heart_items_for(assignments)
     if not items:
         return None
     try:
-        return apply_shop_items(nup_path, zsdic_bytes, items, template="Obj_Heart_Piece",
-                                name_for=heart_actor_name, set_actor=set_heart_actor)
+        return apply_shop_items(
+            nup_path,
+            zsdic_bytes,
+            items,
+            template="Obj_Heart_Piece",
+            name_for=heart_actor_name,
+            set_actor=set_heart_actor,
+            patcher=patcher,
+        )
     except KeyError as exc:  # raised while reading, before anything is written
         raise ShopError(f"file missing from the NUP: {exc}") from exc

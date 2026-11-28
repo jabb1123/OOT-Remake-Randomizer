@@ -13,7 +13,6 @@ from .event_items import EVENT_SLOTS, event_location_name
 from .heart_pickups import FIRE_ARROW_ITEM, FIRE_ARROW_LOCATIONS, HEART_SLOTS, heart_actor_name
 from .npc_grants import NPC_SLOTS
 from .logic import LogicEngine
-from .nup_mod_export import export_mod
 from .nup_parser import parse_nup_header, NupHeader
 from .oot_data import DUNGEON_ITEMS, GOAL_PRESETS, LOGIC_PRESETS, MAJOR_ITEMS
 from .patcher import RomPatcher, _legacy_item_id
@@ -26,6 +25,7 @@ from .rom import RomValidationError, validate_nup_rom
 from .shop_slots import SHOP_SLOTS, shop_actor_capacity
 from .shops import ShopError, shop_actor_name
 from .skulltula_rewards import SKULL_REWARDS, skull_location_name
+from .staged_romfs import StagedRomfs
 from .songs import SONG_SLOTS, song_location_name
 from .world_logic import DEFAULT_WORLD_PATH, LogicError, World, load_world
 
@@ -146,23 +146,27 @@ class OOTRandomizer:
         spoiler_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
         return spoiler_path
 
-    def _export_mod(self, source_path: Path) -> RandomizationResult:
-        """Randomize a scratch copy, then keep only the changed RomFS files as a mod folder."""
+    def _export_mod(self, info) -> RandomizationResult:
+        """Stage the patched RomFS over the source NUP, then commit only the changed files."""
+        source_path = Path(info.path)
         mod_root = Path(self.config.mod_dir)
         mod_root.mkdir(parents=True, exist_ok=True)
-        # The scratch copy sits next to the source ROM so it lands on a disk with room for it.
+        seed = self._resolve_seed()
+        staged = StagedRomfs(source_path)
+        mod_dir = mod_root / f"{source_path.stem}_seed{seed}"
+        # Sidecars are written to a scratch dir beside the source so the mod folder holds only the final files.
         with tempfile.TemporaryDirectory(prefix=".rando_tmp_", dir=source_path.parent) as scratch:
-            scratch_nup = Path(scratch) / f"{source_path.stem}_randomized{source_path.suffix or '.nup'}"
-            inner = dataclass_replace(self.config, mod_dir=None, output_path=str(scratch_nup))
-            result = OOTRandomizer(inner).randomize(str(source_path))
-            mod_dir = mod_root / f"{source_path.stem}_seed{result.seed}"
-            export_mod(source_path, scratch_nup, mod_dir)
-            sidecars = [
+            output_path = (
+                Path(scratch)
+                / f"{source_path.stem}_randomized{source_path.suffix or '.nup'}"
+            )
+            result = self._run(info, output_path, seed, staged=staged)
+            staged.commit(mod_dir)
+            for sidecar in [
                 Path(result.manifest_path),
                 Path(result.patch_manifest_path),
-                scratch_nup.with_suffix(".spoiler.txt"),
-            ]
-            for sidecar in sidecars:
+                output_path.with_suffix(".spoiler.txt"),
+            ]:
                 shutil.copy2(sidecar, mod_dir / sidecar.name)
         return dataclass_replace(
             result,
@@ -172,21 +176,17 @@ class OOTRandomizer:
             status="mod-exported",
         )
 
+    def _resolve_seed(self) -> int:
+        if self.config.seed == 0:
+            return random.SystemRandom().randrange(1, 2**31 - 1)
+        return self.config.seed
+
     def randomize(self, rom_path: str) -> RandomizationResult:
         info = validate_nup_rom(rom_path)
         if self.config.mod_dir:
-            return self._export_mod(Path(info.path))
+            return self._export_mod(info)
 
-        if self.config.seed == 0:
-            seed = random.SystemRandom().randrange(1, 2**31 - 1)
-        else:
-            seed = self.config.seed
-
-        if self.config.logic not in LOGIC_PRESETS:
-            raise RomValidationError(f"Unsupported logic preset: {self.config.logic}")
-        if self.config.goal not in GOAL_PRESETS:
-            raise RomValidationError(f"Unsupported goal preset: {self.config.goal}")
-
+        seed = self._resolve_seed()
         source_path = Path(info.path)
         output_path = self._safe_output_path(source_path)
         output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -208,6 +208,17 @@ class OOTRandomizer:
                 f"Failed to create ROM copy at {output_path}: {exc}. "
                 "Choose a destination with enough free space and write permissions."
             ) from exc
+        return self._run(info, output_path, seed, staged=None)
+
+    def _run(
+        self, info, output_path: Path, seed: int, *, staged: StagedRomfs | None
+    ) -> RandomizationResult:
+        """Plan and patch. With `staged`, writes go to the overlay and `output_path` gets only sidecars."""
+        source_path = Path(info.path)
+        if self.config.logic not in LOGIC_PRESETS:
+            raise RomValidationError(f"Unsupported logic preset: {self.config.logic}")
+        if self.config.goal not in GOAL_PRESETS:
+            raise RomValidationError(f"Unsupported goal preset: {self.config.goal}")
 
         item_order, dungeon_order = self._generate_plan(seed)
         slots = load_default_slots()
@@ -224,7 +235,7 @@ class OOTRandomizer:
             max_shop_actors = None
             if self.config.shop_slots_per_shop:
                 try:
-                    max_shop_actors = shop_actor_capacity(output_path)
+                    max_shop_actors = shop_actor_capacity(source_path)
                 except Exception:
                     # Not a readable NUP container: the patcher falls back to manifest-only.
                     max_shop_actors = None
@@ -332,12 +343,19 @@ class OOTRandomizer:
 
         patcher = RomPatcher()
         try:
-            patch_result = patcher.apply(output_path, patch_records, song_assignments, skull_assignments,
-                                         shop_assignments, event_assignments=event_assignments,
-                                         npc_assignments=npc_assignments,
-                                         skip_intro=self.config.skip_intro,
-                                         heart_assignments=heart_assignments,
-                                         progressive_chests=progressive_targets)
+            patch_result = patcher.apply(
+                source_path if staged is not None else output_path,
+                patch_records,
+                song_assignments,
+                skull_assignments,
+                shop_assignments,
+                event_assignments=event_assignments,
+                npc_assignments=npc_assignments,
+                skip_intro=self.config.skip_intro,
+                heart_assignments=heart_assignments,
+                progressive_chests=progressive_targets,
+                staged=staged,
+            )
         except ShopError as exc:
             raise RomValidationError(f"Shop or heart items could not be applied: {exc}") from exc
         except OSError as exc:

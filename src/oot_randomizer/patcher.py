@@ -14,6 +14,7 @@ import hashlib
 import json
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
+from typing import TYPE_CHECKING
 
 from .chest_events import SWORD_EVENT_FLOW, SWORD_VANILLA_ITEM, skip_sword_demo
 from .cutscene_skips import INTRO_EVENT_FLOW, skip_intro_cutscene
@@ -68,6 +69,9 @@ from .stone_gates import (
     patch_stone_gates,
 )
 from .songs import OCARINA_LEARN_FLOW, SONG_SLOTS, patch_bfevfl_song, patch_bfevfl_songs
+
+if TYPE_CHECKING:
+    from .staged_romfs import StagedRomfs
 
 
 def _legacy_item_id(actor_name: str) -> int:
@@ -203,8 +207,11 @@ class RomPatcher:
         skip_intro: bool = False,
         heart_assignments: list[tuple[str, str]] | None = None,
         progressive_chests: list[tuple[str, int, str]] | None = None,
+        staged: "StagedRomfs | None" = None,
     ) -> "PatchResult":
         """Apply chest, song, skull-reward, event-item, NPC-grant, shop and heart changes to a NUP copy, in place.
+
+        With `staged`, every write goes to that overlay and rom_path is only read.
 
         Shop items (shop_assignments: [(slot name, item, price)]) and heart pickups
         (heart_assignments: [(heart slot, item)]) are applied first: adding their packs grows
@@ -215,6 +222,7 @@ class RomPatcher:
         other patches keep falling back to manifest-only mode unless new packs were already
         written, in which case their error is raised.
         """
+
         if not rom_path.exists():
             return PatchResult(
                 applied=0,
@@ -225,6 +233,7 @@ class RomPatcher:
 
         from .gamedata_list import GAME_DATA_LIST, patch_gamedata_list
         from .nup_chest_patcher import NupChestPatcher, NupPatchError
+        from .staged_nup_patcher import StagedNupPatcher
         from .shop_soldout import DISPLAY_SHOP_FLOW, add_shop_slingshot_bag, patch_kokiri_soldout
         # Group patches by the real scene files and exact chest identity.
         # byte_offset is not required here: the NUP scan resolves the real BYML offsets
@@ -242,6 +251,12 @@ class RomPatcher:
             )
 
         zsdic = zsdic_path.read_bytes()
+        staged_patcher = StagedNupPatcher(staged, zsdic) if staged is not None else None
+        # One flat patcher shared by every step. Each NupChestPatcher keeps its own RESTBL
+        # growth base, so separate instances on the same NUP would grow the same entries twice.
+        flat_patcher = (
+            NupChestPatcher(rom_path, zsdic) if staged_patcher is None else None
+        )
         shop_actors: list[str] = []
         heart_actors: list[str] = []
         if shop_assignments or heart_assignments:
@@ -254,13 +269,23 @@ class RomPatcher:
             if _is_nup_container(rom_path):
                 check_toc_names(rom_path, shop_names + heart_names)
                 if shop_assignments:
-                    shop_result = apply_shop_slots(rom_path, zsdic, shop_assignments)
+                    shop_result = apply_shop_slots(
+                        rom_path,
+                        zsdic,
+                        shop_assignments,
+                        patcher=staged_patcher or flat_patcher,
+                    )
                     shop_actors = [a.name for a in shop_result.actors]
                 if heart_assignments:
-                    heart_result = apply_heart_pickups(rom_path, zsdic, heart_assignments)
+                    heart_result = apply_heart_pickups(
+                        rom_path,
+                        zsdic,
+                        heart_assignments,
+                        patcher=staged_patcher or flat_patcher,
+                    )
                     heart_actors = [a.name for a in heart_result.actors]
 
-        patcher = NupChestPatcher(rom_path, zsdic)
+        patcher = staged_patcher if staged_patcher is not None else flat_patcher
         applied = len(shop_actors) + len(heart_actors)
         try:
             for scene_file, scene_patches in by_scene.items():
