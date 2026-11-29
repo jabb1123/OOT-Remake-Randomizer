@@ -57,9 +57,9 @@ Status: `[ ]` not started, `[~]` in progress, `[x]` done.
   - Text-only changes. ootrr marks these untested in the game.
 - [ ] **Skip first-pickup text**
   - ootrr: `randomizer/core/src/first_pickups.rs`, `pickup_persist.rs`.
-- [ ] **Skip area intros**
+- [~] **Skip area intros** (not started; the skip lock is done, see Cutscenes below)
   - ootrr: `randomizer/core/src/story_skip.rs`, `area_intros.rs`.
-  - Ours: `cutscene_skips.py` covers the opening intro only.
+  - Ours: `cutscene_skips.py` covers the opening intro and the skip lock (`--skip-cutscenes`).
 - [ ] **Chest size matches contents**
   - ootrr: `randomizer/core/src/chest_size.rs`. Marked experimental by ootrr.
 - [ ] **Difficulty, bunny hood speed, spawn enemies, Navi return**

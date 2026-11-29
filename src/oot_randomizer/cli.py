@@ -45,6 +45,9 @@ def build_parser() -> argparse.ArgumentParser:
                       help="Shop shelf slots per shop that hold randomized items (0-4, 0 = off; default 2)")
     rand.add_argument("--skip-intro", action="store_true",
                       help="Skip the opening Introduction cutscene (Kokiri Forest wake-up) at the start of a new game")
+    rand.add_argument("--skip-cutscenes", default="off", choices=["off", "story", "all"],
+                      help="Cutscene skip lock: 'story' unlocks the opening and credits movies, "
+                           "'all' lets every cutscene be skipped with the skip button (default: off)")
     rand.add_argument("--no-heart-shuffle", action="store_true",
                       help="Keep the loose overworld heart pieces as vanilla hearts (they are randomized by default)")
     rand.add_argument("--progressive-items", action="store_true",
@@ -97,6 +100,7 @@ def _cmd_randomize(args: argparse.Namespace) -> None:
         shop_slots_per_shop=args.shop_slots,
         shuffle_heart_pieces=not args.no_heart_shuffle,
         skip_intro=args.skip_intro,
+        skip_cutscenes=args.skip_cutscenes,
         progressive_items=args.progressive_items,
     )
     result = OOTRandomizer(config).randomize(args.rom)

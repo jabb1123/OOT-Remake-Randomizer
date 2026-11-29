@@ -7,12 +7,16 @@ from pathlib import Path
 from evfl import EventFlow
 from evfl.event import ActionEvent
 
+from oot_randomizer.byml7 import dump_byml7, parse_byml7
 from oot_randomizer.cli import build_parser
 from oot_randomizer.cutscene_skips import (
     INTRO_DEMO_EVENT,
     INTRO_ENTRY_POINT,
     INTRO_EVENT_FLOW,
+    SKIP_LOCK_FILE,
     skip_intro_cutscene,
+    unlock_all_cutscenes,
+    unlock_story_cutscenes,
 )
 from oot_randomizer.config import RandomizerConfig
 
@@ -158,6 +162,39 @@ class IntroSkipCutsceneTests(unittest.TestCase):
         # silently stack another flag chain.
         with self.assertRaises(ValueError):
             skip_intro_cutscene(self.patched)
+
+
+class SkipLockTests(unittest.TestCase):
+    REF = f"?Event/EventSetting/EventSettingComponent/SkipSetting/{SKIP_LOCK_FILE}"
+
+    def test_cutscene_skip_is_off_by_default(self):
+        self.assertEqual(RandomizerConfig().skip_cutscenes, "off")
+
+    def test_cli_skip_cutscenes_choices(self):
+        args = build_parser().parse_args(["randomize", "--rom", "game.nup", "--skip-cutscenes", "all"])
+        self.assertEqual(args.skip_cutscenes, "all")
+        with self.assertRaises(SystemExit):
+            build_parser().parse_args(["randomize", "--rom", "game.nup", "--skip-cutscenes", "some"])
+
+    def test_unlock_all_clears_global_lock(self):
+        out = unlock_all_cutscenes(dump_byml7({"IsDisableSkip": True}))
+        self.assertEqual(parse_byml7(out), {"IsDisableSkip": False})
+
+    def test_unlock_all_rejects_file_without_lock(self):
+        with self.assertRaises(ValueError):
+            unlock_all_cutscenes(dump_byml7({"IsDisableSkip": False}))
+
+    def test_unlock_story_drops_only_skip_component(self):
+        raw = dump_byml7({
+            "$parent": "x",
+            "Components": {"EventPlayEnvSetting": "?a", "SkipSetting": self.REF},
+        })
+        out = parse_byml7(unlock_story_cutscenes(raw))
+        self.assertEqual(out, {"$parent": "x", "Components": {"EventPlayEnvSetting": "?a"}})
+
+    def test_unlock_story_rejects_list_without_skip_component(self):
+        with self.assertRaises(ValueError):
+            unlock_story_cutscenes(dump_byml7({"Components": {"EventPlayEnvSetting": "?a"}}))
 
 
 if __name__ == "__main__":

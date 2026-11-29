@@ -17,7 +17,15 @@ from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
 from .chest_events import SWORD_EVENT_FLOW, SWORD_VANILLA_ITEM, skip_sword_demo
-from .cutscene_skips import INTRO_EVENT_FLOW, skip_intro_cutscene
+from .cutscene_skips import (
+    INTRO_EVENT_FLOW,
+    SKIP_CUTSCENE_MODES,
+    SKIP_LOCK_FILE,
+    STORY_SKIP_LISTS,
+    skip_intro_cutscene,
+    unlock_all_cutscenes,
+    unlock_story_cutscenes,
+)
 from .starting_items import patch_intro_flow
 from .kokiri_blocker import MIDO_BLOCKER_PATCHES
 from .world_time import CASTLE_ENTRY_FLOW, add_goto_quest_progress_to_castle_entry
@@ -205,6 +213,7 @@ class RomPatcher:
         event_assignments: dict[str, str] | None = None,
         npc_assignments: dict[str, str] | None = None,
         skip_intro: bool = False,
+        skip_cutscenes: str = "off",
         heart_assignments: list[tuple[str, str]] | None = None,
         progressive_chests: list[tuple[str, int, str]] | None = None,
         staged: "StagedRomfs | None" = None,
@@ -316,6 +325,15 @@ class RomPatcher:
                 applied += 1
             except NupPatchError:
                 pass  # flow absent from this NUP (e.g. test fixtures); the retail NUP always has it
+            if skip_cutscenes not in SKIP_CUTSCENE_MODES:
+                raise ValueError(f"skip_cutscenes must be one of {SKIP_CUTSCENE_MODES}, got {skip_cutscenes!r}")
+            if skip_cutscenes == "all":
+                patcher.replace_file(SKIP_LOCK_FILE, unlock_all_cutscenes)
+                applied += 1
+            elif skip_cutscenes == "story":
+                for list_file in STORY_SKIP_LISTS:
+                    patcher.replace_file(list_file, unlock_story_cutscenes)
+                    applied += 1
             for blocker_flow, blocker_transform in MIDO_BLOCKER_PATCHES:
                 try:
                     patcher.replace_file(blocker_flow, blocker_transform)

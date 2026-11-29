@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import io
 
+from .byml7 import dump_byml7, parse_byml7
+
 INTRO_EVENT_FLOW = "OpeningEvent.bfevfl.zs"
 INTRO_ENTRY_POINT = "Opening_Introduction"
 # Sets the time to 6 AM and sits right before the intro staging. Its `next` is redirected.
@@ -232,3 +234,34 @@ def skip_intro_cutscene(data: bytes) -> bytes:
     out = io.BytesIO()
     flow.write(out)
     return out.getvalue()
+
+
+SKIP_CUTSCENE_MODES = ("off", "story", "all")
+SKIP_LOCK_FILE = "DisableSkip.engine__event__SkipSetting.bgyml"
+SKIP_LOCK_KEY = "IsDisableSkip"
+SKIP_LOCK_COMPONENT = "SkipSetting"
+# The two event lists that carry the lock for the opening movie and the first credits movie.
+STORY_SKIP_LISTS = (
+    "Dm_Kokiri_0000.engine__event__EventSettingComponentList.bgyml",
+    "Dm_StaffCredit_0005.engine__event__EventSettingComponentList.bgyml",
+)
+
+
+def unlock_all_cutscenes(data: bytes) -> bytes:
+    """Clear the global skip lock so every cutscene can be skipped with the skip button."""
+    obj = parse_byml7(data)
+    if obj.get(SKIP_LOCK_KEY) is not True:
+        raise ValueError(f"{SKIP_LOCK_FILE} does not set {SKIP_LOCK_KEY} to true")
+    obj[SKIP_LOCK_KEY] = False
+    return dump_byml7(obj)
+
+
+def unlock_story_cutscenes(data: bytes) -> bytes:
+    """Drop the SkipSetting component from an event list, leaving the other components alone."""
+    obj = parse_byml7(data)
+    components = obj.get("Components")
+    ref = components.get(SKIP_LOCK_COMPONENT) if isinstance(components, dict) else None
+    if not isinstance(ref, str) or not ref.endswith(SKIP_LOCK_FILE):
+        raise ValueError(f"event list does not use {SKIP_LOCK_FILE} as its {SKIP_LOCK_COMPONENT}")
+    del components[SKIP_LOCK_COMPONENT]
+    return dump_byml7(obj)

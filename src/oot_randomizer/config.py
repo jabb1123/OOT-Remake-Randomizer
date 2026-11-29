@@ -24,6 +24,9 @@ class RandomizerConfig:
     # Loose overworld heart pieces hold randomized pickupable items.
     shuffle_heart_pieces: bool = True
     skip_intro: bool = False
+    # Skip lock for cutscenes: "off" keeps the game's locks, "story" unlocks the opening and credits
+    # movies, "all" clears the global lock. Values are listed in cutscene_skips.SKIP_CUTSCENE_MODES.
+    skip_cutscenes: str = "off"
     output_path: str | None = None
     # When set, write a loose-file RomFS mod folder into this directory instead of a ROM copy.
     mod_dir: str | None = None

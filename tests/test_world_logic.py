@@ -224,6 +224,32 @@ C2 = "is_child and Hookshot"
         self.assertIn("C2", res.locations)
 
 
+class DirectedWarpTests(unittest.TestCase):
+    WORLD = """
+[settings]
+goal = "true"
+[exits]
+Lake = "Bow"
+[regions.Root.locations]
+K1 = "true"
+K2 = "Hookshot"
+[regions.Lake.locations]
+L1 = "true"
+"""
+
+    def test_warp_out_of_spawn_area_closes_it(self):
+        world = _world(self.WORLD)
+        self.assertEqual(world.errors, [])
+        res = world.explore({"K1": "Item_Range_Bow", "L1": "Item_Hookshot", "K2": "TBox_Rupee_Red"})
+        self.assertIn("L1", res.locations)
+        self.assertNotIn("K2", res.locations)
+
+    def test_walking_back_from_warp_target_reopens_spawn(self):
+        world = _world(self.WORLD + '[regions.Lake.exits]\nRoot = "true"\n')
+        res = world.explore({"K1": "Item_Range_Bow", "L1": "Item_Hookshot", "K2": "TBox_Rupee_Red"})
+        self.assertIn("K2", res.locations)
+
+
 @unittest.skipUnless(load_default_slots(), "chest_locations_summary.json not available")
 class TemplatePlanningTests(unittest.TestCase):
     @classmethod

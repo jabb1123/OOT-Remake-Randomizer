@@ -450,6 +450,8 @@ class World:
         """Collect everything reachable. Locations not listed in the world count as reachable.
 
         Likewise, a world that lists no Gold Skulltulas counts every token as owned.
+        Movement is directed: once a warp leaves an age's spawn area, that area stays closed
+        unless the walk from the warp's target leads back to it.
         """
         options = options or {}
         items = Counter(self.start_items)
@@ -465,51 +467,84 @@ class World:
                 if item:
                     _grant(items, item)
         events: set[str] = set()
+        event_region: dict[str, str] = {}
         regions: dict[str, set[str]] = {age: set() for age in AGES}
         other_age = "adult" if self.start_age == "child" else "child"
+        back = self.time_travel_back
+        # A player can walk back to their spawn until a warp takes them out of its area. Warps
+        # reach their target from anywhere, so every warp target stays open once it is available.
+        spawn_open = {age: True for age in AGES}
+        warps: dict[str, set[str]] = {age: set() for age in AGES}
 
-        def sweep(age: str) -> bool:
-            changed = False
-            seen = regions[age]
-            if not seen:
-                seen.add(self.spawns[age])
-            frontier = list(seen)
-            while frontier:
-                region = self.regions[frontier.pop()]
-                for name, req in region.events.items():
-                    if name not in events and evaluate(req, items, events, age, options):
-                        events.add(name)
-                        changed = True
-                for loc, req in region.locations.items():
-                    extra = self.extra_requirements.get(loc)
-                    if loc not in reached and evaluate(req, items, events, age, options) and (
-                        extra is None or evaluate(extra, items, events, age, options)
-                    ):
-                        reached.add(loc)
-                        item = self._item_at(loc, placements)
-                        if item:
-                            _grant(items, item)
-                        changed = True
-                for target, req in (*region.exits.items(), *self.global_exits.items()):
-                    if target not in seen and evaluate(req, items, events, age, options):
-                        seen.add(target)
-                        frontier.append(target)
-                        changed = True
-            return changed
+        def entered(age: str) -> bool:
+            return age == self.start_age or (self.time_travel is not None and self.time_travel in events)
 
-        def start_age_frozen() -> bool:
-            # After the other age has been entered, the start age cannot grow until time_travel_back.
-            return (self.time_travel_back is not None and bool(regions[other_age])
-                    and self.time_travel_back not in events)
+        def frozen(age: str) -> bool:
+            # After adult is reached, the start age cannot act until time_travel_back fires.
+            return (age == self.start_age and back is not None and self.time_travel is not None
+                    and self.time_travel in events and back not in events)
+
+        def entry_regions(age: str) -> set[str]:
+            if frozen(age):
+                return set()
+            found = set(warps[age])
+            if spawn_open[age]:
+                found.add(self.spawns[age])
+            if age == self.start_age and back in events:
+                found.add(event_region[back])
+            return found
+
+        def walk(age: str, starts: set[str]) -> bool:
+            """Explore exits from `starts` as `age` until nothing new turns up. True if anything did."""
+            grew = False
+            while True:
+                changed = False
+                seen = set(starts)
+                frontier = list(seen)
+                while frontier:
+                    name = frontier.pop()
+                    regions[age].add(name)
+                    region = self.regions[name]
+                    for event, req in region.events.items():
+                        if event not in events and evaluate(req, items, events, age, options):
+                            events.add(event)
+                            event_region[event] = name
+                            changed = True
+                    for loc, req in region.locations.items():
+                        extra = self.extra_requirements.get(loc)
+                        if loc not in reached and evaluate(req, items, events, age, options) and (
+                            extra is None or evaluate(extra, items, events, age, options)
+                        ):
+                            reached.add(loc)
+                            item = self._item_at(loc, placements)
+                            if item:
+                                _grant(items, item)
+                            changed = True
+                    for target, req in region.exits.items():
+                        if target not in seen and evaluate(req, items, events, age, options):
+                            seen.add(target)
+                            frontier.append(target)
+                if not changed:
+                    return grew
+                grew = True
 
         changed = True
         while changed:
             changed = False
-            # The start age is swept to a fixpoint before the other age, so everything reachable
-            # before time travel is counted before any item from the other age is.
-            if not start_age_frozen() and sweep(self.start_age):
-                changed = True
-            elif self.time_travel and self.time_travel in events and sweep(other_age):
+            for age in (self.start_age, other_age):
+                if not entered(age) or frozen(age):
+                    continue
+                if walk(age, entry_regions(age)):
+                    changed = True
+                for target, req in self.global_exits.items():
+                    if target not in warps[age] and evaluate(req, items, events, age, options):
+                        warps[age].add(target)
+                        changed = True
+                if warps[age] and spawn_open[age]:
+                    spawn_open[age] = False
+                    changed = True
+            if back in events and spawn_open[self.start_age]:
+                spawn_open[self.start_age] = False
                 changed = True
         return SearchResult(items, events, reached, regions)
 

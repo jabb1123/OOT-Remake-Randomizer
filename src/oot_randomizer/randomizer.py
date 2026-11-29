@@ -352,6 +352,7 @@ class OOTRandomizer:
                 event_assignments=event_assignments,
                 npc_assignments=npc_assignments,
                 skip_intro=self.config.skip_intro,
+                skip_cutscenes=self.config.skip_cutscenes,
                 heart_assignments=heart_assignments,
                 progressive_chests=progressive_targets,
                 staged=staged,
